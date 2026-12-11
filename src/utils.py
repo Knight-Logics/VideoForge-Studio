@@ -8,8 +8,15 @@ import sys
 from pathlib import Path
 
 
+def _subprocess_kwargs() -> dict:
+    kwargs: dict = {"capture_output": True, "text": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return kwargs
+
+
 def run_command(command: list[str], description: str) -> None:
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(command, **_subprocess_kwargs())
     if result.returncode != 0:
         raise RuntimeError(
             f"{description} failed.\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
@@ -79,7 +86,7 @@ def get_media_duration_seconds(path: Path) -> float:
         "default=noprint_wrappers=1:nokey=1",
         str(path),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, **_subprocess_kwargs())
     if result.returncode != 0:
         raise RuntimeError(f"ffprobe could not read duration for {path}")
     return float(result.stdout.strip())

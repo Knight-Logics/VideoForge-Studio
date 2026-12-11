@@ -9,7 +9,7 @@ from typing import Optional
 
 import requests
 
-from .utils import resolve_command
+from .utils import get_media_duration_seconds, resolve_command
 
 ELEVENLABS_API_URL = "https://api.elevenlabs.io/v1"
 
@@ -25,25 +25,9 @@ def sanitize_tts_text(text: str) -> str:
 
 
 def _probe_duration(audio_path: Path) -> float:
-    result = subprocess.run(
-        [
-            resolve_command("ffprobe"),
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(audio_path),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        return 0.0
     try:
-        return float(result.stdout.strip())
-    except ValueError:
+        return get_media_duration_seconds(audio_path)
+    except (RuntimeError, ValueError, OSError):
         return 0.0
 
 
@@ -179,36 +163,37 @@ def generate_speech_hq_with_timestamps(
         raise RuntimeError("ELEVENLABS_VOICE_ID is not set")
 
     cleaned_text = sanitize_tts_text(text)
+    model_id = (timestamp_model_id or audio_model_id or "eleven_flash_v2_5").strip()
 
-    audio_result = _generate_audio_only(
-        cleaned_text,
-        output_path,
-        resolved_api_key,
-        resolved_voice,
-        audio_model_id,
-        voice_settings,
-    )
+    # Single-call ElevenLabs /with-timestamps returns both MP3 audio_base64 and character alignment.
     timing_result = _generate_timestamps(
         cleaned_text,
         resolved_api_key,
         resolved_voice,
-        timestamp_model_id,
+        model_id,
         voice_settings,
     )
 
-    hq_duration = audio_result.get("duration", 0.0)
-    ts_duration = timing_result.get("timestamp_duration", 0.0)
+    audio_data = timing_result.get("audio_data") or b""
+    if not audio_data:
+        raise RuntimeError("ElevenLabs timestamp endpoint returned empty audio_base64")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(audio_data)
+
+    probed_duration = _probe_duration(output_path)
+    ts_duration = float(timing_result.get("timestamp_duration", 0.0) or 0.0)
     word_timings = timing_result.get("word_timings", [])
 
-    if hq_duration > 0 and ts_duration > 0 and word_timings:
-        scale = hq_duration / ts_duration
+    if probed_duration > 0 and ts_duration > 0 and word_timings:
+        scale = probed_duration / ts_duration
         word_timings = [
             (word, start * scale, end * scale) for word, start, end in word_timings
         ]
 
     return {
         "audio_path": output_path,
-        "duration": hq_duration if hq_duration > 0 else ts_duration,
+        "duration": probed_duration if probed_duration > 0 else ts_duration,
         "word_timings": word_timings,
     }
 
@@ -234,7 +219,7 @@ def generate_voice_preview(text: str, voice_id: str, api_key: Optional[str] = No
     url = f"{ELEVENLABS_API_URL}/text-to-speech/{resolved_voice}"
     payload = {
         "text": cleaned_text,
-        "model_id": "eleven_monolingual_v1",
+        "model_id": "eleven_multilingual_v2",
         "output_format": "mp3_44100_128",
         "voice_settings": {
             "stability": 0.5,

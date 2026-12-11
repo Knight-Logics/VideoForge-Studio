@@ -17,6 +17,13 @@ def _find_font(size: int):
     candidates = [
         "C:/Windows/Fonts/GILLUBCD.TTF",
         "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/ARIAL.TTF",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/Library/Fonts/Arial Bold.ttf",
     ]
     for candidate in candidates:
         font_path = Path(candidate)

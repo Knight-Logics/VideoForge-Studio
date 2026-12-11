@@ -28,7 +28,12 @@
             </p>
           </div>
         </div>
-        <p class="subhead">Render ranked videos from variable uploads with animated overlays, optional ElevenLabs narration, word captions, intermissions, and final export.</p>
+        <p class="subhead">Ranked / Top 10 YouTube videos in minutes — animated overlays, optional narration, Shorts + landscape presets. v0.5.0</p>
+        <div id="templateBar" class="row" style="gap:8px;flex-wrap:wrap;margin-top:12px;">
+          <button type="button" class="secondary-btn" data-template="top5_shorts">Top 5 Shorts</button>
+          <button type="button" class="secondary-btn" data-template="top5_landscape">Top 5 Landscape</button>
+          <button type="button" class="secondary-btn" data-template="top10_landscape">Top 10 Landscape</button>
+        </div>
         <div id="updateStatusBanner" class="update-banner" hidden>
           <span id="updateStatusText">Checking for updates...</span>
           <a id="updateDownloadLink" href="#" hidden>Download Update</a>
@@ -344,11 +349,20 @@
   <div id="recoveryModalOverlay" class="modal-overlay" hidden>
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="recoveryModalTitle">
       <h3 id="recoveryModalTitle">Restore Your Access</h3>
-      <p class="field-note">Enter the email linked to your account and we&#8217;ll send you your access code.</p>
+      <p class="field-note">Enter the email linked to your Knight Account and we&#8217;ll send you a 6-digit verification code.</p>
       <label style="margin-top:12px">
         Email address
         <input type="email" id="recoveryEmailInput" placeholder="your@email.com" style="margin-top:6px">
       </label>
+      <div id="recoveryOtpRow" hidden style="margin-top:10px">
+        <label>
+          6-Digit Verification Code
+          <input type="text" id="recoveryOtpInput" placeholder="123456" maxlength="12" style="margin-top:6px">
+        </label>
+        <div class="modal-actions" style="margin-top:8px">
+          <button type="button" id="verifyRecoveryOtpBtn" class="primary-action" style="min-width:0;flex:1">Verify Code &amp; Restore</button>
+        </div>
+      </div>
       <p class="field-note" id="recoveryStatus" style="margin-top:8px; min-height:18px;"></p>
       <div class="modal-actions">
         <button type="button" id="sendRecoveryBtn" class="primary-action" style="min-width:0;flex:1">Send My Code</button>

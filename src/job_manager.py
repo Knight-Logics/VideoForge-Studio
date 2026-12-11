@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Generator, Optional
+from typing import Callable, Generator, Optional
 
 from .models import RenderSettings
 from .pipeline_engine import run_render_pipeline
@@ -49,7 +49,12 @@ class JobManager:
         self._jobs: dict[str, RenderJob] = {}
         self._lock = threading.Lock()
 
-    def create_job(self, settings: RenderSettings) -> RenderJob:
+    def create_job(
+        self,
+        settings: RenderSettings,
+        on_complete: Optional[Callable[[RenderJob], None]] = None,
+        on_fail: Optional[Callable[[RenderJob, Exception], None]] = None,
+    ) -> RenderJob:
         job_id = uuid.uuid4().hex
         job = RenderJob(job_id=job_id, created_at=datetime.utcnow().isoformat() + "Z")
 
@@ -58,7 +63,7 @@ class JobManager:
 
         thread = threading.Thread(
             target=self._run_job,
-            args=(job, settings),
+            args=(job, settings, on_complete, on_fail),
             daemon=True,
         )
         thread.start()
@@ -88,7 +93,13 @@ class JobManager:
             },
         )
 
-    def _run_job(self, job: RenderJob, settings: RenderSettings) -> None:
+    def _run_job(
+        self,
+        job: RenderJob,
+        settings: RenderSettings,
+        on_complete: Optional[Callable[[RenderJob], None]] = None,
+        on_fail: Optional[Callable[[RenderJob, Exception], None]] = None,
+    ) -> None:
         try:
             job.status = "running"
             self._update_status(job, "Starting render", 1, status="running")
@@ -103,10 +114,22 @@ class JobManager:
                 progress_callback=lambda msg, pct: self._update_status(job, msg, pct),
             )
 
+            if on_complete is not None:
+                try:
+                    on_complete(job)
+                except Exception:
+                    logger.exception("Post-render completion callback failed", extra={"job_id": job.job_id})
+
             job.output_file = output_path.name
             self._update_status(job, "Render completed", 100, status="completed")
             self._emit(job, "done", {"job_id": job.job_id, "output_file": job.output_file})
         except Exception as exc:
+            if on_fail is not None:
+                try:
+                    on_fail(job, exc)
+                except Exception:
+                    logger.exception("Post-render failure callback failed", extra={"job_id": job.job_id})
+
             job.status = "failed"
             job.error = str(exc)
             logger.exception("Render job failed", extra={"job_id": job.job_id})

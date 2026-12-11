@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
+$AppVersion = '0.5.0'
 $innoCompiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
 if (-not (Test-Path $innoCompiler)) {
     Write-Host 'ISCC.exe not found. Install Inno Setup 6 first.' -ForegroundColor Yellow
@@ -10,8 +11,8 @@ if (-not (Test-Path $innoCompiler)) {
 $distExe = Join-Path $PSScriptRoot 'dist\VideoForge-Studio\VideoForge-Studio.exe'
 if (-not (Test-Path $distExe)) {
     Write-Host 'EXE build not found. Building exe package first...' -ForegroundColor Cyan
-    & .\package_windows_exe_release.ps1
+    & .\build_windows_exe.ps1
 }
 
-& $innoCompiler 'VideoForge-Studio.iss'
-Write-Host 'Inno Setup installer build complete.' -ForegroundColor Green
+& $innoCompiler "/DMyAppVersion=$AppVersion" 'VideoForge-Studio.iss'
+Write-Host "Inno Setup installer build complete (v$AppVersion)." -ForegroundColor Green

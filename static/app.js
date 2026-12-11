@@ -2363,11 +2363,18 @@ if (secureCreditsConfirmBtn) {
   });
 }
 
+const recoveryOtpRow = document.getElementById("recoveryOtpRow");
+const recoveryOtpInput = document.getElementById("recoveryOtpInput");
+const verifyRecoveryOtpBtn = document.getElementById("verifyRecoveryOtpBtn");
+
 function openRecoveryModal() {
   if (!recoveryModalOverlay) return;
   if (recoveryEmailInput) recoveryEmailInput.value = "";
+  if (recoveryOtpInput) recoveryOtpInput.value = "";
+  if (recoveryOtpRow) recoveryOtpRow.hidden = true;
   if (recoveryStatus) recoveryStatus.textContent = "";
   if (sendRecoveryBtn) sendRecoveryBtn.disabled = false;
+  if (verifyRecoveryOtpBtn) verifyRecoveryOtpBtn.disabled = false;
   recoveryModalOverlay.hidden = false;
   if (recoveryEmailInput) recoveryEmailInput.focus();
 }
@@ -2406,20 +2413,65 @@ if (sendRecoveryBtn) {
     sendRecoveryBtn.disabled = true;
     if (recoveryStatus) recoveryStatus.textContent = "Sending...";
     try {
+      const isKnight = !billingConfig || billingConfig.billing_mode === "knight";
+      const endpoint = isKnight ? "/api/billing/request-code" : "/api/billing/recover";
       const fd = new FormData();
       fd.append("email", email);
-      const res = await fetch("/api/billing/recover", { method: "POST", body: fd });
+      const res = await fetch(endpoint, { method: "POST", body: fd });
       const data = await res.json();
-      if (res.status === 503) {
-        if (recoveryStatus) recoveryStatus.textContent = data.error || "Email recovery is not configured on this server yet.";
+      if (!res.ok) {
+        if (recoveryStatus) recoveryStatus.textContent = data.error || "Could not send verification code.";
         sendRecoveryBtn.disabled = false;
         return;
       }
-      if (recoveryStatus) recoveryStatus.textContent = data.message || "If that email is on file, you'll receive your access code shortly.";
-      // Leave button disabled to prevent double-send
+      if (isKnight && recoveryOtpRow) {
+        recoveryOtpRow.hidden = false;
+        if (recoveryStatus) recoveryStatus.textContent = "6-digit code sent! Enter it above to restore your account.";
+        if (recoveryOtpInput) recoveryOtpInput.focus();
+      } else {
+        if (recoveryStatus) recoveryStatus.textContent = data.message || "If that email is on file, you'll receive your access code shortly.";
+      }
     } catch (_err) {
       if (recoveryStatus) recoveryStatus.textContent = "Network error — try again.";
       sendRecoveryBtn.disabled = false;
+    }
+  });
+}
+
+if (verifyRecoveryOtpBtn) {
+  verifyRecoveryOtpBtn.addEventListener("click", async () => {
+    const email = recoveryEmailInput ? recoveryEmailInput.value.trim() : "";
+    const code = recoveryOtpInput ? recoveryOtpInput.value.trim() : "";
+    if (!email || !code) {
+      if (recoveryStatus) recoveryStatus.textContent = "Enter both your email and the 6-digit code.";
+      return;
+    }
+    verifyRecoveryOtpBtn.disabled = true;
+    if (recoveryStatus) recoveryStatus.textContent = "Verifying code...";
+    try {
+      const fd = new FormData();
+      fd.append("email", email);
+      fd.append("code", code);
+      const res = await fetch("/api/billing/verify-code", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        if (recoveryStatus) recoveryStatus.textContent = data.error || "Invalid or expired code.";
+        verifyRecoveryOtpBtn.disabled = false;
+        return;
+      }
+      const token = String(data.token || "").trim();
+      const tokenInput = getTokenInput();
+      if (token && tokenInput) {
+        tokenInput.value = token;
+        localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      }
+      setAccountBillingStatus(data);
+      updateNarrationBillingUI();
+      if (recoveryStatus) recoveryStatus.textContent = "Account restored!";
+      setTimeout(() => closeRecoveryModal(), 600);
+    } catch (_err) {
+      if (recoveryStatus) recoveryStatus.textContent = "Network error — try again.";
+      verifyRecoveryOtpBtn.disabled = false;
     }
   });
 }
@@ -2489,3 +2541,25 @@ if (applyRestoreCodeBtn) {
     }
   });
 }
+
+/* One-click YouTube templates (v1.0) */
+document.querySelectorAll('#templateBar [data-template]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const key = btn.getAttribute('data-template');
+    const templates = (billingConfig && billingConfig.templates) || {};
+    const tpl = templates[key];
+    if (!tpl) {
+      log('Template catalog not loaded yet. Wait a second and try again.');
+      return;
+    }
+    const title1 = document.getElementById('titleLine1');
+    const title2 = document.getElementById('titleLine2');
+    if (title1) title1.value = tpl.title_line_1 || title1.value;
+    if (title2) title2.value = tpl.title_line_2 || title2.value;
+    const width = document.getElementById('outputWidth');
+    const height = document.getElementById('outputHeight');
+    if (width) width.value = tpl.output_width;
+    if (height) height.value = tpl.output_height;
+    log(Applied template:  ( clips, x). Upload  clips then Start Render.);
+  });
+});

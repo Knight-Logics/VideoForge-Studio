@@ -5,12 +5,23 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 
+CROSS_PLATFORM_FONT_FALLBACKS = [
+    "C:/Windows/Fonts/arialbd.ttf",
+    "C:/Windows/Fonts/ARIAL.TTF",
+    "C:/Windows/Fonts/segoeuib.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+]
+
 FONT_CANDIDATES = {
-    "gill-sans-ultra-bold": ["C:/Windows/Fonts/GILLUBCD.TTF", "C:/Windows/Fonts/arialbd.ttf"],
-    "arial-bold": ["C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/ARIAL.TTF"],
-    "impact": ["C:/Windows/Fonts/impact.ttf", "C:/Windows/Fonts/arialbd.ttf"],
-    "bahnschrift-semi": ["C:/Windows/Fonts/bahnschrift.ttf", "C:/Windows/Fonts/arialbd.ttf"],
-    "segoe-ui-bold": ["C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf"],
+    "gill-sans-ultra-bold": ["C:/Windows/Fonts/GILLUBCD.TTF", *CROSS_PLATFORM_FONT_FALLBACKS],
+    "arial-bold": [*CROSS_PLATFORM_FONT_FALLBACKS],
+    "impact": ["C:/Windows/Fonts/impact.ttf", *CROSS_PLATFORM_FONT_FALLBACKS],
+    "bahnschrift-semi": ["C:/Windows/Fonts/bahnschrift.ttf", *CROSS_PLATFORM_FONT_FALLBACKS],
+    "segoe-ui-bold": ["C:/Windows/Fonts/segoeuib.ttf", *CROSS_PLATFORM_FONT_FALLBACKS],
 }
 
 

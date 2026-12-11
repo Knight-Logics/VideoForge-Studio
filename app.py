@@ -21,6 +21,7 @@ from werkzeug.utils import secure_filename
 
 from src.billing import BillingStore
 from src.job_manager import JobManager
+from src.knight_billing import KnightBillingClient
 from src.models import ClipInput, RenderSettings
 from src.render_history import RenderHistory
 from src.token_service import create_paid_access_token, is_valid_paid_access_token
@@ -71,19 +72,53 @@ APP_BASE_URL = os.environ.get("APP_BASE_URL", "http://127.0.0.1:5055")
 APP_HOST = os.environ.get("APP_HOST", "127.0.0.1")
 APP_PORT = int(os.environ.get("APP_PORT", os.environ.get("PORT", "5055")))
 APP_DEBUG = os.environ.get("APP_DEBUG", "false").lower() == "true"
-APP_VERSION = (os.environ.get("APP_VERSION") or "0.4.5").strip()
+APP_VERSION = (os.environ.get("APP_VERSION") or "0.5.0").strip()
+VIDEOFORGE_BILLING_MODE = (os.environ.get("VIDEOFORGE_BILLING_MODE") or "knight").strip().lower()
+KNIGHT_SESSION_FILE = Path(os.environ.get("KNIGHT_SESSION_FILE", str(WORKSPACE / "knight_session.json")))
 APP_UPDATE_ENABLED = os.environ.get("APP_UPDATE_ENABLED", "true").lower() == "true"
 APP_UPDATE_REPO = (os.environ.get("APP_UPDATE_REPO") or "Knight-Logics/VideoForge-Studio").strip()
 SMTP_CONFIGURED = bool(SMTP_HOST and SMTP_USER and SMTP_PASS and SMTP_FROM)
 
 VIDEO_RENDER_PRICE_CREDITS = max(1, int(os.environ.get("VIDEO_RENDER_PRICE_CREDITS", "1")))
 NARRATION_WORDS_PER_CREDIT = max(1, int(os.environ.get("NARRATION_WORDS_PER_CREDIT", "30")))
+MAX_NARRATION_WORDS = max(30, int(os.environ.get("MAX_NARRATION_WORDS", "600")))
+# Refuse shared-key narration when estimated COGS would exceed credit revenue * this factor.
+NARRATION_COGS_SAFETY = float(os.environ.get("NARRATION_COGS_SAFETY", "0.70"))
+ELEVENLABS_COST_PER_1K_CHARS_USD = float(os.environ.get("ELEVENLABS_COST_PER_1K_CHARS_USD", "0.22"))
 ALLOWED_VIDEO_EXTENSIONS = {"mp4", "mov", "mkv", "webm"}
 ALLOWED_AUDIO_EXTENSIONS = {"mp3", "wav", "m4a", "aac"}
 CLIP_MIN = int(os.environ.get("CLIP_MIN", "3"))
 CLIP_MAX = int(os.environ.get("CLIP_MAX", "10"))
 DEFAULT_ELEVENLABS_VOICE_ID = (os.environ.get("ELEVENLABS_VOICE_ID") or "").strip()
 ELEVENLABS_VOICE_OPTIONS_JSON = (os.environ.get("ELEVENLABS_VOICE_OPTIONS_JSON") or "").strip()
+
+# One-click YouTube templates (clip count + canvas)
+RENDER_TEMPLATES = {
+    "top5_shorts": {
+        "label": "Top 5 Shorts",
+        "clip_count": 5,
+        "output_width": 1440,
+        "output_height": 2560,
+        "title_line_1": "Top 5",
+        "title_line_2": "YouTube Shorts Ready",
+    },
+    "top10_landscape": {
+        "label": "Top 10 Landscape",
+        "clip_count": 10,
+        "output_width": 1920,
+        "output_height": 1080,
+        "title_line_1": "Top 10",
+        "title_line_2": "Ranked Countdown",
+    },
+    "top5_landscape": {
+        "label": "Top 5 Landscape",
+        "clip_count": 5,
+        "output_width": 1920,
+        "output_height": 1080,
+        "title_line_1": "Top 5",
+        "title_line_2": "Ranked Countdown",
+    },
+}
 
 DEFAULT_ELEVENLABS_VOICE_OPTIONS = [
     {"id": "JBFqnCBsd6RMkjVDRZzb", "label": "George"},
@@ -105,7 +140,28 @@ if DEFAULT_RENDER_FPS not in RENDER_FPS_OPTIONS:
 job_manager = JobManager(WORKSPACE)
 render_history = RenderHistory(RENDER_HISTORY_FILE)
 billing_store = BillingStore(BILLING_TOKENS_FILE, BILLING_AUDIT_FILE)
+knight_billing = KnightBillingClient(
+    api_base=os.environ.get("KNIGHT_ACCOUNT_API"),
+    app_version=APP_VERSION,
+    session_file=KNIGHT_SESSION_FILE,
+)
 CLIENT_DIAGNOSTIC_EVENTS = deque(maxlen=400)
+
+
+def _is_knight_billing_mode() -> bool:
+    mode = (os.environ.get("VIDEOFORGE_BILLING_MODE") or VIDEOFORGE_BILLING_MODE or "knight").strip().lower()
+    return mode != "local"
+
+
+def _get_request_param(name: str, default: str = "") -> str:
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict) and name in payload and payload.get(name) is not None:
+        return str(payload.get(name)).strip()
+    if name in request.form:
+        return str(request.form.get(name) or default).strip()
+    if name in request.args:
+        return str(request.args.get(name) or default).strip()
+    return default
 
 if STRIPE_SECRET_KEY:
     stripe.api_key = STRIPE_SECRET_KEY
@@ -191,8 +247,22 @@ def _sanitize_user_text(value: str, field_name: str, max_length: int) -> str:
 
 def _calculate_narration_credit_cost(captions: list[str]) -> tuple[int, int]:
     words = sum(_count_words(caption) for caption in captions)
+    if words > MAX_NARRATION_WORDS:
+        raise ValueError(
+            f"Narration is capped at {MAX_NARRATION_WORDS} words for shared-key pricing "
+            f"(this job has {words}). Shorten captions or use your own ElevenLabs key."
+        )
     billable_words = max(1, words)
     credits = max(1, math.ceil(billable_words / NARRATION_WORDS_PER_CREDIT))
+    # Approximate chars ≈ words * 5.5 for COGS check against credit revenue.
+    est_chars = max(1, int(words * 5.5))
+    est_cogs = (est_chars / 1000.0) * ELEVENLABS_COST_PER_1K_CHARS_USD
+    revenue = credits * (STRIPE_PRICE_1_CREDIT_CENTS / 100.0)
+    if ALLOW_SHARED_ELEVENLABS_KEY and est_cogs > revenue * NARRATION_COGS_SAFETY:
+        raise ValueError(
+            "This narration would cost more than VideoForge earns on shared ElevenLabs. "
+            "Shorten the script or disable shared-key narration."
+        )
     return words, credits
 
 
@@ -581,7 +651,15 @@ def create_app() -> Flask:
                 return jsonify({"error": str(exc)}), 400
             clip_inputs.append(ClipInput(file_path=saved, caption=caption_text))
 
-        narration_word_count, narration_credit_cost = _calculate_narration_credit_cost([clip.caption for clip in clip_inputs])
+        narration_word_count = sum(_count_words(clip.caption) for clip in clip_inputs)
+        narration_credit_cost = 0
+        if enable_narration:
+            try:
+                narration_word_count, narration_credit_cost = _calculate_narration_credit_cost(
+                    [clip.caption for clip in clip_inputs]
+                )
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
 
         background_music = None
         music_file = request.files.get("background_music")
@@ -615,8 +693,92 @@ def create_app() -> Flask:
         charged_credits = 0
         charged_free_trial_used = 0
         charged_paid_used = 0
-        
-        # Determine total render cost and attempt credit consumption
+        knight_reservation_id = ""
+        knight_token = ""
+
+        if _is_knight_billing_mode():
+            access_token = (request.form.get("paid_access_token") or request.form.get("token") or "").strip()
+            account_email = (request.form.get("email") or "").strip().lower()
+            knight_token = access_token
+
+            if settings.enable_narration:
+                has_server_key = bool(os.environ.get("ELEVENLABS_API_KEY", ""))
+                if not (ALLOW_SHARED_ELEVENLABS_KEY and has_server_key):
+                    return jsonify(
+                        {
+                            "error": "Narration is currently unavailable because the server-hosted ElevenLabs key is not configured."
+                        }
+                    ), 400
+
+                reserve_res = knight_billing.reserve(
+                    credits=narration_credit_cost,
+                    require_paid_only=True,
+                    token=access_token,
+                    email=account_email,
+                    metadata={"kind": "narration_render", "narration_words": narration_word_count},
+                )
+                if not reserve_res.get("ok"):
+                    http_status = int(reserve_res.get("http_status") or 402)
+                    if reserve_res.get("offline"):
+                        http_status = 503
+                    elif reserve_res.get("payment_required") or http_status == 402:
+                        http_status = 402
+                    return jsonify(
+                        {
+                            "error": reserve_res.get("error") or "Insufficient paid credits for narration render.",
+                            "payment_required": bool(reserve_res.get("payment_required") or http_status == 402),
+                            "required_credits": narration_credit_cost,
+                            "remaining_credits": int(reserve_res.get("paid_credits", reserve_res.get("credits", 0)) or 0),
+                            "narration_words": narration_word_count,
+                        }
+                    ), http_status
+                knight_reservation_id = str(reserve_res.get("reservation_id") or "").strip()
+            else:
+                reserve_res = knight_billing.reserve(
+                    credits=VIDEO_RENDER_PRICE_CREDITS,
+                    require_paid_only=False,
+                    token=access_token,
+                    email=account_email,
+                    metadata={"kind": "standard_render"},
+                )
+                if not reserve_res.get("ok"):
+                    http_status = int(reserve_res.get("http_status") or 402)
+                    if reserve_res.get("offline"):
+                        http_status = 503
+                    elif reserve_res.get("payment_required") or http_status == 402:
+                        http_status = 402
+                    return jsonify(
+                        {
+                            "error": reserve_res.get("error") or "No free trial renders or credits remaining.",
+                            "payment_required": bool(reserve_res.get("payment_required") or http_status == 402),
+                            "required_credits": VIDEO_RENDER_PRICE_CREDITS,
+                            "remaining_credits": int(reserve_res.get("credits", 0) or 0),
+                        }
+                    ), http_status
+                knight_reservation_id = str(reserve_res.get("reservation_id") or "").strip()
+
+            def _commit_reservation(_job) -> None:
+                if knight_reservation_id:
+                    knight_billing.commit(knight_reservation_id, token=knight_token)
+
+            def _release_reservation(_job, _exc) -> None:
+                if knight_reservation_id:
+                    knight_billing.release(knight_reservation_id, token=knight_token)
+
+            try:
+                job = job_manager.create_job(
+                    settings,
+                    on_complete=_commit_reservation,
+                    on_fail=_release_reservation,
+                )
+            except Exception as exc:
+                if knight_reservation_id:
+                    knight_billing.release(knight_reservation_id, token=knight_token)
+                return jsonify({"error": str(exc)}), 500
+
+            return jsonify({"job_id": job.job_id, "reservation_id": knight_reservation_id})
+
+        # Legacy local BillingStore mode (VIDEOFORGE_BILLING_MODE=local)
         if settings.enable_narration:
             has_server_key = bool(os.environ.get("ELEVENLABS_API_KEY", ""))
             if not (ALLOW_SHARED_ELEVENLABS_KEY and has_server_key):
@@ -677,7 +839,6 @@ def create_app() -> Flask:
                 # If consumption fails (0 credits), still allow render — it's a free render
 
         try:
-
             job = job_manager.create_job(settings)
         except Exception as exc:
             if charged_token:
@@ -988,24 +1149,42 @@ def create_app() -> Flask:
 
     @app.get("/api/billing/config")
     def billing_config():
+        knight_mode = _is_knight_billing_mode()
         return jsonify(
             {
+                "billing_mode": "knight" if knight_mode else "local",
                 "shared_key_enabled": ALLOW_SHARED_ELEVENLABS_KEY,
                 "shared_key_requires_payment": REQUIRE_PAYMENT_FOR_SHARED_KEY,
                 "shared_key_render_price_credits": SHARED_KEY_RENDER_PRICE_CREDITS,
                 "video_render_price_credits": VIDEO_RENDER_PRICE_CREDITS,
                 "narration_words_per_credit": NARRATION_WORDS_PER_CREDIT,
+                "max_narration_words": MAX_NARRATION_WORDS,
                 "free_trial_credits": FREE_TRIAL_CREDITS,
-                "free_trial_claim_scope": "ip",
-                "stripe_configured": bool(STRIPE_SECRET_KEY),
+                "free_trial_claim_scope": "machine_account" if knight_mode else "ip",
+                "stripe_configured": True if knight_mode else bool(STRIPE_SECRET_KEY),
                 "price_per_credit_cents": STRIPE_PRICE_1_CREDIT_CENTS,
                 "currency": STRIPE_CURRENCY,
-                "email_recovery_configured": SMTP_CONFIGURED,
+                "email_recovery_configured": True if knight_mode else SMTP_CONFIGURED,
+                "templates": RENDER_TEMPLATES,
+                "app_version": APP_VERSION,
             }
         )
 
+    @app.get("/api/templates")
+    def list_templates():
+        return jsonify({"ok": True, "templates": RENDER_TEMPLATES})
+
     @app.get("/api/billing/status")
     def billing_status():
+        if _is_knight_billing_mode():
+            token = (request.args.get("token") or "").strip()
+            email = (request.args.get("email") or "").strip().lower()
+            res = knight_billing.status(email=email, token=token)
+            if not res.get("ok"):
+                http_status = int(res.get("http_status") or (503 if res.get("offline") else 502))
+                return jsonify({"ok": False, "error": res.get("error") or "Billing status unavailable", "offline": bool(res.get("offline"))}), http_status
+            return jsonify(knight_billing.normalize_status(res))
+
         token = (request.args.get("token") or "").strip()
         claim = billing_store.get_free_trial_claim(_get_claim_key())
 
@@ -1032,6 +1211,64 @@ def create_app() -> Flask:
             }
         )
 
+    @app.post("/api/billing/request-code")
+    def billing_request_code():
+        email = _get_request_param("email").lower()
+        if not email or "@" not in email or len(email) > 254:
+            return jsonify({"ok": False, "error": "A valid email address is required."}), 400
+        res = knight_billing.request_code(email)
+        if not res.get("ok"):
+            http_status = int(res.get("http_status") or (503 if res.get("offline") else 400))
+            return jsonify({"ok": False, "error": res.get("error") or "Could not send verification code."}), http_status
+        return jsonify(res)
+
+    @app.post("/api/billing/verify-code")
+    def billing_verify_code():
+        email = _get_request_param("email").lower()
+        code = _get_request_param("code")
+        if not email or "@" not in email or len(email) > 254:
+            return jsonify({"ok": False, "error": "A valid email address is required."}), 400
+        if not code:
+            return jsonify({"ok": False, "error": "Verification code is required."}), 400
+        res = knight_billing.verify_code(email, code)
+        if not res.get("ok"):
+            http_status = int(res.get("http_status") or (503 if res.get("offline") else 401))
+            return jsonify({"ok": False, "error": res.get("error") or "Invalid or expired verification code."}), http_status
+        normalized = knight_billing.normalize_status(res)
+        return jsonify({**res, **normalized})
+
+    @app.post("/api/billing/restore")
+    def billing_restore():
+        email = _get_request_param("email").lower()
+        recovery_code = _get_request_param("recovery_code")
+        token = _get_request_param("token")
+        if not email or "@" not in email:
+            return jsonify({"ok": False, "error": "A valid email address is required."}), 400
+        res = knight_billing.restore(email=email, recovery_code=recovery_code, token=token)
+        if not res.get("ok"):
+            http_status = int(res.get("http_status") or (503 if res.get("offline") else 401))
+            return jsonify(res), http_status
+        return jsonify({**res, **knight_billing.normalize_status(res)})
+
+    @app.post("/api/billing/portal")
+    def billing_portal():
+        email = _get_request_param("email").lower()
+        recovery_code = _get_request_param("recovery_code")
+        token = _get_request_param("token")
+        return_url = _get_request_param("return_url")
+        if not email or "@" not in email:
+            return jsonify({"ok": False, "error": "A valid email address is required."}), 400
+        res = knight_billing.portal(
+            email=email,
+            recovery_code=recovery_code,
+            token=token,
+            return_url=return_url,
+        )
+        if not res.get("ok"):
+            http_status = int(res.get("http_status") or (503 if res.get("offline") else 401))
+            return jsonify(res), http_status
+        return jsonify(res)
+
     @app.post("/api/billing/link-email")
     def billing_link_email():
         token = (request.form.get("token") or "").strip()
@@ -1057,9 +1294,23 @@ def create_app() -> Flask:
     def billing_recover():
         from datetime import datetime, timezone
 
-        email = (request.form.get("email") or "").strip().lower()
+        email = _get_request_param("email").lower()
         if not email or "@" not in email or len(email) > 254:
             return jsonify({"error": "A valid email address is required."}), 400
+
+        if _is_knight_billing_mode():
+            res = knight_billing.request_code(email)
+            if not res.get("ok"):
+                http_status = int(res.get("http_status") or (503 if res.get("offline") else 400))
+                return jsonify({"ok": False, "error": res.get("error") or "Could not send verification code."}), http_status
+            return jsonify(
+                {
+                    "ok": True,
+                    "email_sent": bool(res.get("email_sent", True)),
+                    "expires_in_seconds": int(res.get("expires_in_seconds", 600) or 600),
+                    "message": "Verification code sent. Enter the 6-digit code from your email.",
+                }
+            )
 
         # Always the same message to prevent email enumeration
         generic_ok = {"ok": True, "message": "If that email is on file, you'll receive your access code shortly."}
@@ -1123,6 +1374,26 @@ def create_app() -> Flask:
 
     @app.post("/api/billing/create-token")
     def create_token():
+        if _is_knight_billing_mode():
+            email = _get_request_param("email").lower()
+            token = _get_request_param("token")
+            res = knight_billing.claim_trial(email=email, token=token)
+            if not res.get("ok"):
+                # Fall back to status if trial already claimed
+                res = knight_billing.status(email=email, token=token)
+            if not res.get("ok"):
+                http_status = int(res.get("http_status") or (503 if res.get("offline") else 502))
+                return jsonify({"ok": False, "error": res.get("error") or "Could not initialize Knight Account."}), http_status
+            normalized = knight_billing.normalize_status(res)
+            return jsonify(
+                {
+                    **normalized,
+                    "token": normalized["token"] or knight_billing.machine_id,
+                    "free_trial_granted": bool(normalized["free_trial_remaining"] > 0),
+                    "free_trial_credits": normalized["free_trial_remaining"],
+                }
+            )
+
         token = create_paid_access_token()
         free_trial_granted = False
         status = billing_store.get_status(token)
@@ -1150,6 +1421,43 @@ def create_app() -> Flask:
 
     @app.post("/api/payments/create-checkout-session")
     def create_checkout_session():
+        if _is_knight_billing_mode():
+            plan_id = _get_request_param("plan_id")
+            credits_raw = _get_request_param("credits", "1")
+            email = _get_request_param("email").lower()
+            token = _get_request_param("token")
+            success_url = _get_request_param("success_url") or _build_checkout_success_url()
+            cancel_url = _get_request_param("cancel_url") or STRIPE_CANCEL_URL
+
+            credits: int | None = None
+            if not plan_id:
+                try:
+                    credits = int(credits_raw)
+                except ValueError:
+                    return jsonify({"error": "credits must be an integer"}), 400
+                if credits <= 0 or credits > MAX_CHECKOUT_CREDITS:
+                    return jsonify({"error": f"credits must be between 1 and {MAX_CHECKOUT_CREDITS}"}), 400
+
+            res = knight_billing.create_checkout(
+                plan_id=plan_id,
+                credits=credits,
+                email=email,
+                token=token,
+                success_url=success_url,
+                cancel_url=cancel_url,
+            )
+            if not res.get("ok"):
+                http_status = int(res.get("http_status") or (503 if res.get("offline") else 502))
+                return jsonify({"ok": False, "error": res.get("error") or "Could not create checkout session."}), http_status
+            return jsonify(
+                {
+                    "ok": True,
+                    "url": res.get("url") or res.get("checkout_url") or "",
+                    "checkout_url": res.get("checkout_url") or res.get("url") or "",
+                    "session_id": res.get("session_id") or "",
+                }
+            )
+
         if not STRIPE_SECRET_KEY:
             return jsonify({"error": "Stripe is not configured on server"}), 503
 
@@ -1204,6 +1512,29 @@ def create_app() -> Flask:
 
     @app.post("/api/payments/confirm-session")
     def confirm_checkout_session():
+        if _is_knight_billing_mode():
+            session_id = _get_request_param("session_id")
+            token = _get_request_param("token")
+            if not session_id:
+                return jsonify({"error": "session_id is required"}), 400
+            res = knight_billing.confirm_session(session_id=session_id, token=token)
+            if not res.get("ok"):
+                http_status = int(res.get("http_status") or (503 if res.get("offline") else 400))
+                return jsonify({"ok": False, "error": res.get("error") or "Could not confirm checkout session."}), http_status
+            status = knight_billing.normalize_status(res)
+            return jsonify(
+                {
+                    "ok": True,
+                    "session_id": session_id,
+                    "credited_credits": int(res.get("credited", 0) or 0),
+                    "credited": int(res.get("credited", 0) or 0),
+                    "already_processed": bool(res.get("already_processed", False)),
+                    "email_sent": bool(res.get("email_sent", False)),
+                    "status": status,
+                    "account": res.get("account"),
+                }
+            )
+
         if not STRIPE_SECRET_KEY:
             return jsonify({"error": "Stripe is not configured on server"}), 503
 

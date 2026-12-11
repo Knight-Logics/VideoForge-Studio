@@ -15,3 +15,11 @@ workspace/test_assets/
 # Live billing data — contains real user tokens & payment records
 workspace/billing_tokens.json
 workspace/billing_audit.jsonl
+*.bak-*
+build/
+dist/
+release/
+VideoForge-Studio.spec
+workspace/knight_session.json
+workspace/render_history.json
+workspace/logs/
